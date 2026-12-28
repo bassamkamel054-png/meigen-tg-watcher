@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import io
 import json
 import os
 import re
@@ -517,6 +518,26 @@ def save_seen(
 
 # -------------------------------------------------------------- telegram --
 
+def prepare_photo_bytes(data: bytes) -> bytes:
+    """Return JPEG bytes small enough for a Telegram photo upload.
+
+    Converts PNG/WebP to JPEG, caps the longest side at 2560 px and
+    lowers quality until the result is under ~4.5 MB.
+    """
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(data))
+    img = img.convert("RGB")
+    img.thumbnail((2560, 2560))
+    for quality in (88, 80, 72, 64):
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=quality, optimize=True)
+        out = buf.getvalue()
+        if len(out) <= 4_500_000:
+            return out
+    return out
+
+
 class Telegram:
     def __init__(self, token: str, channel_id: str) -> None:
         self._base = f"https://api.telegram.org/bot{token}"
@@ -565,6 +586,45 @@ class Telegram:
     def send_text(self, chat_id, text: str) -> None:
         self.call("sendMessage", {"chat_id": chat_id, "text": text})
 
+    def send_photo_upload(self, photo_url: str, caption: str) -> None:
+        """Download the image, shrink it, and upload it as a real photo.
+
+        Telegram refuses sendPhoto-by-URL for files over 5 MB, and MeiGen
+        PNGs are often 9 MB+, which used to degrade the post to a bare
+        text message with a link instead of the reference photo.
+        """
+        resp = requests.get(
+            photo_url, timeout=60, headers={"User-Agent": USER_AGENT}
+        )
+        resp.raise_for_status()
+        data = prepare_photo_bytes(resp.content)
+        for attempt in range(4):
+            try:
+                up = requests.post(
+                    f"{self._base}/sendPhoto",
+                    data={
+                        "chat_id": self.channel_id,
+                        "caption": caption[:1024],
+                        "parse_mode": "HTML",
+                    },
+                    files={"photo": ("photo.jpg", data, "image/jpeg")},
+                    timeout=120,
+                )
+            except requests.RequestException as e:
+                if attempt == 3:
+                    raise RuntimeError(f"Telegram sendPhoto upload: {e}") from e
+                wait = 2 ** (attempt + 1)
+                log(f"Telegram sendPhoto upload error ({e}); retrying in {wait}s")
+                time.sleep(wait)
+                continue
+            payload = up.json() if up.content else {}
+            if payload.get("ok"):
+                return
+            raise RuntimeError(
+                f"Telegram sendPhoto upload failed: HTTP {up.status_code} "
+                f"{payload.get('description', payload)}"
+            )
+
     def send_item(self, item: dict) -> None:
         """Post photo/prompt pairs separately: one photo, one prompt.
 
@@ -602,15 +662,22 @@ class Telegram:
                         },
                     )
                 except RuntimeError as e:
-                    log(f"sendPhoto failed ({e}); falling back to a text message")
-                    self.call(
-                        "sendMessage",
-                        {
-                            "chat_id": self.channel_id,
-                            "text": (caption + "\n" + html.escape(photo))[:4096],
-                            "parse_mode": "HTML",
-                        },
-                    )
+                    # Most common cause: the image is over Telegram's 5 MB
+                    # limit for photos sent by URL. Download, compress and
+                    # upload it as a real photo before giving up to text.
+                    log(f"sendPhoto by URL failed ({e}); uploading compressed copy")
+                    try:
+                        self.send_photo_upload(photo, caption)
+                    except Exception as e2:
+                        log(f"photo upload failed ({e2}); falling back to text")
+                        self.call(
+                            "sendMessage",
+                            {
+                                "chat_id": self.channel_id,
+                                "text": (caption + "\n" + html.escape(photo))[:4096],
+                                "parse_mode": "HTML",
+                            },
+                        )
             # The prompt itself, in a tap-to-copy code block, right below.
             # The last chunk ends with the channel handle below the code
             # box, so a forwarded prompt leads back to the channel.

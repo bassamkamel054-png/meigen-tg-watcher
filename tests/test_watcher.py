@@ -133,6 +133,47 @@ class TestCaption(unittest.TestCase):
         self.assertEqual(calls[2][1]["photo"], "https://x/2.jpg")
         self.assertIn("second", calls[3][1]["text"])
 
+    def test_photo_url_failure_uploads_compressed_photo(self):
+        tg = watcher.Telegram.__new__(watcher.Telegram)
+        tg.channel_id = "-1001"
+        calls = []
+
+        def fake_call(method, body):
+            calls.append((method, body))
+            if method == "sendPhoto":
+                raise RuntimeError("Telegram sendPhoto failed: HTTP 400 file is too big")
+            return {"ok": True}
+
+        tg.call = fake_call
+        tg.send_photo_upload = lambda url, caption: calls.append(
+            ("sendPhotoUpload", {"photo": url, "caption": caption})
+        )
+        tg.send_item(
+            {
+                "id": "1",
+                "prompt": "a robot in a forest",
+                "model": "midjourney",
+                "media_urls": ["https://x/big.png"],
+            }
+        )
+        self.assertEqual(
+            [c[0] for c in calls],
+            ["sendPhoto", "sendPhotoUpload", "sendMessage"],
+        )
+
+    def test_prepare_photo_bytes_shrinks_png(self):
+        import io as _io
+
+        from PIL import Image
+
+        buf = _io.BytesIO()
+        Image.new("RGB", (3000, 3000), (200, 30, 30)).save(buf, "PNG")
+        out = watcher.prepare_photo_bytes(buf.getvalue())
+        self.assertLessEqual(len(out), 4_500_000)
+        img = Image.open(_io.BytesIO(out))
+        self.assertEqual(img.format, "JPEG")
+        self.assertLessEqual(max(img.size), 2560)
+
     def test_chunk_text(self):
         chunks = watcher.chunk_text("a\n" * 3000, 4000)
         self.assertTrue(all(len(c) <= 4000 for c in chunks))

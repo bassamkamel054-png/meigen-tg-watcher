@@ -1,0 +1,52 @@
+name: Telegram inbox - post sent MeiGen links
+
+on:
+  schedule:
+    # GitHub's minimum cron interval is 5 minutes; links sent to the
+    # bot in private chat are picked up within a few minutes.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+# Same group as the hourly watcher: never post at the same time or
+# race on seen.json.
+concurrency:
+  group: meigen-tg-watcher
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  inbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check bot inbox for MeiGen links
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
+          TG_OWNER_ID: ${{ secrets.TG_OWNER_ID }}
+          MEIGEN_MODE: inbox
+        run: python watcher.py
+
+      - name: Commit seen.json if it changed
+        if: always()
+        run: |
+          if git diff --quiet -- seen.json; then
+            echo "seen.json unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "meigen-tg-watcher[bot]"
+          git config user.email "meigen-tg-watcher[bot]@users.noreply.github.com"
+          git add seen.json
+          git commit -m "chore: update seen.json [skip ci]"
+          git push

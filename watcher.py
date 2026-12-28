@@ -466,21 +466,48 @@ def load_browse_offset() -> int:
     return _load_state_value("browse_offset")
 
 
+def load_posted_hashes() -> list[str]:
+    if not SEEN_PATH.exists():
+        return []
+    try:
+        data = json.loads(SEEN_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return []
+    if isinstance(data, dict) and isinstance(data.get("posted_hashes"), list):
+        return [str(x) for x in data["posted_hashes"]]
+    return []
+
+
+def content_hashes(item: dict) -> list[str]:
+    """Hashes of each prompt segment, for duplicate detection even when
+    the same prompt reappears under a different MeiGen id."""
+    hashes = []
+    for segment in split_prompts(item.get("prompt") or ""):
+        normalized = re.sub(r"\s+", " ", segment.strip().lower())
+        if normalized:
+            hashes.append(hashlib.sha256(normalized.encode()).hexdigest())
+    return hashes
+
+
 def save_seen(
     seen: list[str],
     browse_offset: int | None = None,
     tg_update_offset: int | None = None,
+    posted_hashes: list[str] | None = None,
 ) -> None:
     trimmed = seen[-SEEN_LIMIT:]
     if browse_offset is None:
         browse_offset = load_browse_offset()
     if tg_update_offset is None:
         tg_update_offset = _load_state_value("tg_update_offset")
+    if posted_hashes is None:
+        posted_hashes = load_posted_hashes()
     payload = {
         "version": 1,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "browse_offset": browse_offset,
         "tg_update_offset": tg_update_offset,
+        "posted_hashes": posted_hashes[-SEEN_LIMIT:],
         "seen": trimmed,
     }
     tmp = SEEN_PATH.with_suffix(".json.tmp")
@@ -665,8 +692,36 @@ _STOPWORDS = {
 }
 
 
-def make_hashtags(prompt: str, count: int = 4) -> list[str]:
-    """Exactly `count` hashtags relevant to the prompt's style/subject."""
+MODEL_TAGS = [
+    ("nanobanana", "#NanoBanana"),
+    ("gptimage", "#GPTImage"),
+    ("gpt image", "#GPTImage"),
+    ("chatgpt", "#ChatGPT"),
+    ("midjourney", "#Midjourney"),
+    ("flux", "#FluxAI"),
+    ("grok", "#GrokImagine"),
+    ("dall", "#DALLE"),
+    ("stable diffusion", "#StableDiffusion"),
+    ("ideogram", "#Ideogram"),
+    ("leonardo", "#LeonardoAI"),
+    ("firefly", "#AdobeFirefly"),
+    ("imagen", "#Imagen"),
+    ("seedream", "#Seedream"),
+    ("qwen", "#QwenImage"),
+]
+
+
+def model_tag(model: str) -> str | None:
+    text = (model or "").lower()
+    for key, tag in MODEL_TAGS:
+        if key in text:
+            return tag
+    return None
+
+
+def make_hashtags(prompt: str, count: int = 4, model: str = "") -> list[str]:
+    """Exactly `count` hashtags: style/subject tags plus the model tag
+    and #AIPrompts, so posts surface in Telegram hashtag/keyword search."""
     text = f" {prompt.lower()} "
     matched: list[tuple[int, str]] = []
     for keywords, tag in STYLE_TAGS:
@@ -694,12 +749,15 @@ def make_hashtags(prompt: str, count: int = 4) -> list[str]:
                 tags.append(tag)
             if len(tags) >= count:
                 break
-    for filler in ("#AIPrompt", "#AIArt", "#PromptBank", "#PromptEngineering"):
+    for filler in ("#AIArt", "#PromptBank", "#PromptEngineering"):
         if len(tags) >= count:
             break
         if filler not in tags:
             tags.append(filler)
-    return tags[:count]
+    # Reserve the last slots for discoverability tags.
+    reserved = [t for t in (model_tag(model), "#AIPrompts") if t]
+    tags = [t for t in tags if t not in reserved]
+    return (tags[: count - len(reserved)] + reserved)[:count]
 
 
 _PROMPT_HEADING = re.compile(
@@ -750,7 +808,7 @@ def build_caption(item: dict, prompt_segment: str) -> str:
     lines = ["📝 Full prompt below 👇"]
     if item.get("model"):
         lines.append(f"🤖 Model: {html.escape(str(item['model']))}")
-    lines.append(" ".join(make_hashtags(prompt_segment)))
+    lines.append(" ".join(make_hashtags(prompt_segment, model=str(item.get("model") or ""))))
     if TG_CHANNEL_HANDLE:
         lines.append(f"More prompts: {html.escape(TG_CHANNEL_HANDLE)}")
     return "\n\n".join(lines)
@@ -822,14 +880,8 @@ def run_inbox(tg_token: str, tg_channel: str) -> int:
             )
             continue
         force = "force" in text.lower() or "دوباره" in text
+        posted_hashes = load_posted_hashes()
         for item_id in ids:
-            if item_id in seen and not force:
-                telegram.send_text(
-                    chat["id"],
-                    "این آیتم قبلاً منتشر شده است. برای انتشار دوباره، "
-                    "لینک را با کلمه force بفرستید.",
-                )
-                continue
             try:
                 item = enrich(
                     {"id": item_id, "media_urls": [], "prompt": "",
@@ -837,14 +889,33 @@ def run_inbox(tg_token: str, tg_channel: str) -> int:
                 )
                 if not item.get("prompt") or not item.get("media_urls"):
                     raise ValueError("prompt/media not found for this link")
+                hashes = content_hashes(item)
+                if not force and (
+                    item_id in seen
+                    or any(h in posted_hashes for h in hashes)
+                ):
+                    if item_id not in seen:
+                        seen.append(item_id)
+                        save_seen(seen, tg_update_offset=offset)
+                    telegram.send_text(
+                        chat["id"],
+                        "⚠️ این لینک قبلاً در کانال منتشر شده است، پس دوباره "
+                        "پستش نکردم. یک لینک دیگر بفرستید. "
+                        "(برای انتشار مجدد همین پست، کلمه force را هم بنویسید.)",
+                    )
+                    continue
                 telegram.send_item(item)
+                for h in hashes:
+                    if h not in posted_hashes:
+                        posted_hashes.append(h)
             except Exception as e:  # noqa: BLE001 - report back to owner
                 log(f"Inbox post failed for {item_id}: {e}")
                 telegram.send_text(chat["id"], f"❌ منتشر نشد: {e}")
                 continue
             if item_id not in seen:
                 seen.append(item_id)
-            save_seen(seen, tg_update_offset=offset)
+            save_seen(seen, tg_update_offset=offset,
+                      posted_hashes=posted_hashes)
             log(f"Inbox posted {item_id}")
             telegram.send_text(chat["id"], "✅ در کانال منتشر شد.")
     save_seen(seen, tg_update_offset=offset)
@@ -893,8 +964,9 @@ def main() -> int:
              "author": "", "created_at": ""}
             for i in ids
         ]
-        log(f"Direct link mode: posting {len(items)} item(s) on request")
-        return _post_fresh(items, seen, tg_token, tg_channel, None)
+        force = os.environ.get("MEIGEN_FORCE", "").lower() in {"1", "true", "yes"}
+        log(f"Direct link mode: posting {len(items)} item(s) on request (force={force})")
+        return _post_fresh(items, seen, tg_token, tg_channel, None, force=force)
 
     pending_offset: int | None = None
     try:
@@ -943,6 +1015,7 @@ def _post_fresh(
     tg_token: str,
     tg_channel: str,
     pending_offset: int | None,
+    force: bool = False,
 ) -> int:
     log(f"{len(fresh)} new item(s) to post")
     if not fresh:
@@ -951,6 +1024,7 @@ def _post_fresh(
         return 0
 
     telegram = None if DRY_RUN else Telegram(tg_token, tg_channel)
+    posted_hashes = load_posted_hashes()
     posted = 0
     for item in fresh:
         try:
@@ -958,6 +1032,18 @@ def _post_fresh(
         except SourceUnavailable as e:
             log(f"SOURCE UNAVAILABLE during enrich: {e}")
             break
+        hashes = content_hashes(item)
+        if not force and (
+            item["id"] in seen or any(h in posted_hashes for h in hashes)
+        ):
+            # Duplicate guard shared by auto and manual posting: never
+            # publish the same item/prompt twice.
+            log(f"ALREADY POSTED: {item['id']} is already in the channel; skipping")
+            if item["id"] not in seen:
+                seen.append(item["id"])
+            if not DRY_RUN:
+                save_seen(seen, pending_offset, posted_hashes=posted_hashes)
+            continue
         if DRY_RUN:
             segments = split_prompts(item.get("prompt") or "")
             pairs = list(zip(item["media_urls"], segments)) or [(None, segments[0])]
@@ -976,12 +1062,15 @@ def _post_fresh(
             time.sleep(2)  # stay well under Telegram channel rate limits
         if item["id"] not in seen:
             seen.append(item["id"])
+        for h in hashes:
+            if h not in posted_hashes:
+                posted_hashes.append(h)
         posted += 1
         if not DRY_RUN:
-            save_seen(seen)  # persist after each success: no duplicates
+            save_seen(seen, posted_hashes=posted_hashes)  # no duplicates
 
     if pending_offset is not None and not DRY_RUN:
-        save_seen(seen, pending_offset)
+        save_seen(seen, pending_offset, posted_hashes=posted_hashes)
     log(f"Done. Posted {posted} item(s).")
     return 0
 

@@ -450,26 +450,37 @@ def load_seen() -> list[str]:
     return []
 
 
-def load_browse_offset() -> int:
+def _load_state_value(key: str) -> int:
     if not SEEN_PATH.exists():
         return 0
     try:
         data = json.loads(SEEN_PATH.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return 0
-    if isinstance(data, dict) and isinstance(data.get("browse_offset"), int):
-        return max(0, data["browse_offset"])
+    if isinstance(data, dict) and isinstance(data.get(key), int):
+        return max(0, data[key])
     return 0
 
 
-def save_seen(seen: list[str], browse_offset: int | None = None) -> None:
+def load_browse_offset() -> int:
+    return _load_state_value("browse_offset")
+
+
+def save_seen(
+    seen: list[str],
+    browse_offset: int | None = None,
+    tg_update_offset: int | None = None,
+) -> None:
     trimmed = seen[-SEEN_LIMIT:]
     if browse_offset is None:
         browse_offset = load_browse_offset()
+    if tg_update_offset is None:
+        tg_update_offset = _load_state_value("tg_update_offset")
     payload = {
         "version": 1,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "browse_offset": browse_offset,
+        "tg_update_offset": tg_update_offset,
         "seen": trimmed,
     }
     tmp = SEEN_PATH.with_suffix(".json.tmp")
@@ -516,6 +527,16 @@ class Telegram:
                 f"{payload.get('description', payload)}"
             )
         raise RuntimeError(f"Telegram {method}: retries exhausted")
+
+    def get_updates(self, offset: int) -> list[dict]:
+        payload = self.call(
+            "getUpdates",
+            {"offset": offset, "timeout": 0, "allowed_updates": ["message"]},
+        )
+        return payload.get("result", [])
+
+    def send_text(self, chat_id, text: str) -> None:
+        self.call("sendMessage", {"chat_id": chat_id, "text": text})
 
     def send_item(self, item: dict) -> None:
         """Post photo/prompt pairs separately: one photo, one prompt.
@@ -748,6 +769,88 @@ def chunk_text(text: str, size: int) -> list[str]:
     return chunks
 
 
+
+_MEIGEN_ID = re.compile(
+    r"community_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d{12,}"
+)
+
+
+def extract_meigen_ids(text: str) -> list[str]:
+    """Extract MeiGen item ids from a message containing page links.
+
+    Accepts any meigen.ai URL shape (the id is the long numeric or
+    community_<uuid> token in it) or a bare id.
+    """
+    ids: list[str] = []
+    for match in _MEIGEN_ID.finditer(text or ""):
+        if match.group(0) not in ids:
+            ids.append(match.group(0))
+    return ids
+
+
+def run_inbox(tg_token: str, tg_channel: str) -> int:
+    """Post items whose links the owner sent to the bot in private chat.
+
+    Only messages from TG_OWNER_ID are honored. Send a meigen.ai link
+    and the item is published to the channel in the usual style; add
+    the word "force" (or "دوباره") to repost an already-posted item.
+    """
+    owner = os.environ.get("TG_OWNER_ID", "").strip()
+    if not owner:
+        log("NOT CONFIGURED: TG_OWNER_ID is missing; inbox disabled, "
+            "updates left unconsumed.")
+        return 0
+    telegram = Telegram(tg_token, tg_channel)
+    seen = load_seen()
+    offset = _load_state_value("tg_update_offset")
+    updates = telegram.get_updates(offset)
+    log(f"Inbox: {len(updates)} update(s) from offset={offset}")
+    for update in updates:
+        offset = max(offset, int(update.get("update_id", 0)) + 1)
+        msg = update.get("message") or {}
+        chat = msg.get("chat") or {}
+        sender = str((msg.get("from") or {}).get("id", ""))
+        text = msg.get("text") or msg.get("caption") or ""
+        if chat.get("type") != "private" or sender != owner:
+            continue
+        ids = extract_meigen_ids(text)
+        if not ids:
+            telegram.send_text(
+                chat["id"],
+                "لینک صفحه meigen.ai را بفرستید تا همان لحظه در کانال منتشر کنم. "
+                "برای انتشار مجدد یک پست تکراری، کلمه force را هم بنویسید.",
+            )
+            continue
+        force = "force" in text.lower() or "دوباره" in text
+        for item_id in ids:
+            if item_id in seen and not force:
+                telegram.send_text(
+                    chat["id"],
+                    "این آیتم قبلاً منتشر شده است. برای انتشار دوباره، "
+                    "لینک را با کلمه force بفرستید.",
+                )
+                continue
+            try:
+                item = enrich(
+                    {"id": item_id, "media_urls": [], "prompt": "",
+                     "model": "", "author": "", "created_at": ""}
+                )
+                if not item.get("prompt") or not item.get("media_urls"):
+                    raise ValueError("prompt/media not found for this link")
+                telegram.send_item(item)
+            except Exception as e:  # noqa: BLE001 - report back to owner
+                log(f"Inbox post failed for {item_id}: {e}")
+                telegram.send_text(chat["id"], f"❌ منتشر نشد: {e}")
+                continue
+            if item_id not in seen:
+                seen.append(item_id)
+            save_seen(seen, tg_update_offset=offset)
+            log(f"Inbox posted {item_id}")
+            telegram.send_text(chat["id"], "✅ در کانال منتشر شد.")
+    save_seen(seen, tg_update_offset=offset)
+    return 0
+
+
 # ------------------------------------------------------------------ main --
 
 def sort_oldest_first(items: list[dict]) -> list[dict]:
@@ -770,6 +873,28 @@ def main() -> int:
             "Settings > Secrets and variables > Actions."
         )
         return 0
+
+    if MEIGEN_MODE == "inbox":
+        try:
+            return run_inbox(tg_token, tg_channel)
+        except SourceUnavailable as e:
+            log(f"SOURCE UNAVAILABLE: {e}")
+            return 0
+
+    direct_url = os.environ.get("MEIGEN_URL", "").strip()
+    if direct_url:
+        ids = extract_meigen_ids(direct_url)
+        if not ids:
+            log(f"MEIGEN_URL has no recognizable MeiGen id: {direct_url!r}")
+            return 1
+        seen = load_seen()
+        items = [
+            {"id": i, "media_urls": [], "prompt": "", "model": "",
+             "author": "", "created_at": ""}
+            for i in ids
+        ]
+        log(f"Direct link mode: posting {len(items)} item(s) on request")
+        return _post_fresh(items, seen, tg_token, tg_channel, None)
 
     pending_offset: int | None = None
     try:
@@ -849,7 +974,8 @@ def _post_fresh(
                 break
             log(f"Posted {item['id']}")
             time.sleep(2)  # stay well under Telegram channel rate limits
-        seen.append(item["id"])
+        if item["id"] not in seen:
+            seen.append(item["id"])
         posted += 1
         if not DRY_RUN:
             save_seen(seen)  # persist after each success: no duplicates

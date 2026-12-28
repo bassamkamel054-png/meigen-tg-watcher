@@ -183,5 +183,15 @@ class TestFeatured(unittest.TestCase):
         self.assertEqual(scanned, 4)
 
 
+class TestInbox(unittest.TestCase):
+    def test_extract_ids(self):
+        text = "https://www.meigen.ai/gallery/2109123213351632977 and community_554a5031-3429-4603-8df6-ad131074d01d"
+        self.assertEqual(
+            watcher.extract_meigen_ids(text),
+            ["2109123213351632977", "community_554a5031-3429-4603-8df6-ad131074d01d"],
+        )
+        self.assertEqual(watcher.extract_meigen_ids("hello"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

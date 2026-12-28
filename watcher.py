@@ -612,12 +612,21 @@ class Telegram:
                         },
                     )
             # The prompt itself, in a tap-to-copy code block, right below.
-            for chunk in chunk_text(segment, 3500):
+            # The last chunk ends with the channel handle below the code
+            # box, so a forwarded prompt leads back to the channel.
+            chunks = chunk_text(segment, 3500)
+            for i, chunk in enumerate(chunks):
+                text = f"<pre>{html.escape(chunk)}</pre>"
+                if i == len(chunks) - 1 and TG_CHANNEL_HANDLE:
+                    text += (
+                        "\n\n✨ More prompts: "
+                        f"{html.escape(TG_CHANNEL_HANDLE)}"
+                    )
                 self.call(
                     "sendMessage",
                     {
                         "chat_id": self.channel_id,
-                        "text": f"<pre>{html.escape(chunk)}</pre>",
+                        "text": text,
                         "parse_mode": "HTML",
                     },
                 )

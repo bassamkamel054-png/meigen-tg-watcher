@@ -363,9 +363,19 @@ class Telegram:
 
     def call(self, method: str, body: dict) -> dict:
         for attempt in range(4):
-            status, payload, _ = http_json(
-                "POST", f"{self._base}/{method}", body=body, timeout=60
-            )
+            try:
+                status, payload, _ = http_json(
+                    "POST", f"{self._base}/{method}", body=body, timeout=60
+                )
+            except SourceUnavailable as e:
+                # Transient network error talking to Telegram: retry with
+                # backoff instead of failing the whole run.
+                if attempt == 3:
+                    raise
+                wait = 2 ** (attempt + 1)
+                log(f"Telegram {method} network error ({e}); retrying in {wait}s")
+                time.sleep(wait)
+                continue
             if payload.get("ok"):
                 return payload
             retry_after = (
@@ -643,7 +653,11 @@ def main() -> int:
             log("[dry-run] caption:\n" + caption)
         else:
             assert telegram is not None
-            telegram.send_item(item)  # raises on failure; progress saved below
+            try:
+                telegram.send_item(item)
+            except SourceUnavailable as e:
+                log(f"TELEGRAM UNREACHABLE: {e}; will retry next run")
+                break
             log(f"Posted {item['id']}")
             time.sleep(2)  # stay well under Telegram channel rate limits
         seen.append(item["id"])

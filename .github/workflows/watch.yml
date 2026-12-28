@@ -1,0 +1,65 @@
+name: Watch MeiGen and post to Telegram
+
+on:
+  schedule:
+    # Every 10 minutes (UTC). GitHub may delay scheduled runs under load.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      send_on_first_run:
+        description: "Post current items even if seen.json is empty (otherwise first run only seeds)"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Only log what would be posted, send nothing"
+        type: boolean
+        default: false
+
+# Never let two runs post at the same time.
+concurrency:
+  group: meigen-tg-watcher
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run watcher
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
+          MEIGEN_API_KEY: ${{ secrets.MEIGEN_API_KEY }}
+          # Optional repository variables (Settings > Secrets and variables > Actions > Variables)
+          MEIGEN_QUERY: ${{ vars.MEIGEN_QUERY || 'ai art' }}
+          MEIGEN_PAGES: ${{ vars.MEIGEN_PAGES || '1' }}
+          MEIGEN_LIST_URL: ${{ vars.MEIGEN_LIST_URL || '' }}
+          MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '10' }}
+          SEND_ON_FIRST_RUN: ${{ inputs.send_on_first_run && '1' || '' }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: python watcher.py
+
+      - name: Commit seen.json if it changed
+        if: always()
+        run: |
+          if git diff --quiet -- seen.json; then
+            echo "seen.json unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "meigen-tg-watcher[bot]"
+          git config user.email "meigen-tg-watcher[bot]@users.noreply.github.com"
+          git add seen.json
+          git commit -m "chore: update seen.json [skip ci]"
+          git push

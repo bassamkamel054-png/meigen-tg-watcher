@@ -15,6 +15,10 @@ on:
         description: "Only log what would be posted, send nothing"
         type: boolean
         default: false
+      meigen_url:
+        description: "Optional meigen.ai page link to post immediately instead of the hourly Popular item"
+        type: string
+        default: ""
 
 # Never let two runs post at the same time.
 concurrency:
@@ -51,6 +55,7 @@ jobs:
           MEIGEN_MODE: ${{ vars.MEIGEN_MODE || 'featured' }}
           SEND_ON_FIRST_RUN: ${{ inputs.send_on_first_run && '1' || '' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          MEIGEN_URL: ${{ inputs.meigen_url || '' }}
         run: python watcher.py
 
       - name: Commit seen.json if it changed

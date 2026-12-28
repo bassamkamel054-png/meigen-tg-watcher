@@ -57,32 +57,23 @@ class TestParsing(unittest.TestCase):
 
 
 class TestCaption(unittest.TestCase):
-    def test_short_prompt_fits(self):
-        caption, overflow = watcher.build_caption(
-            {
-                "id": "item12345",
-                "prompt": "hello",
-                "model": "nanobanana",
-                "author": "someauthor",
-            }
+    def test_caption_structure(self):
+        caption = watcher.build_caption(
+            {"id": "item12345", "model": "gptimage", "author": "someauthor"},
+            "a cyberpunk portrait",
         )
-        self.assertIn("<pre>hello</pre>", caption)
-        self.assertIn("Model: nanobanana", caption)
-        self.assertIn("More prompts: @promptbaank", caption)
+        lines = caption.split("\n")
+        self.assertEqual(lines[0], "📝 Full prompt below 👇")
+        self.assertEqual(lines[1], "")
+        self.assertEqual(lines[2], "🤖 Model: gptimage")
+        self.assertEqual(lines[3], "")
+        self.assertEqual(lines[4].count("#"), 4)
+        self.assertEqual(lines[5], "")
+        self.assertEqual(lines[6], "More prompts: @promptbaank")
         self.assertNotIn("MeiGen", caption)
         self.assertNotIn("someauthor", caption)
         self.assertNotIn("item12345", caption)
-        self.assertEqual(caption.count("#"), 4)
-        self.assertEqual(overflow, "")
         self.assertLessEqual(len(caption), 1024)
-
-    def test_long_prompt_overflows(self):
-        caption, overflow = watcher.build_caption(
-            {"id": "1", "prompt": "x" * 5000, "model": "", "author": ""}
-        )
-        self.assertLessEqual(len(caption), 1024)
-        self.assertEqual(caption.count("#"), 4)
-        self.assertIn("x" * 5000, overflow)
 
     def test_hashtags_relevant_and_exactly_four(self):
         tags = watcher.make_hashtags(
@@ -92,28 +83,55 @@ class TestCaption(unittest.TestCase):
         self.assertIn("#Cyberpunk", tags)
         self.assertIn("#Portrait", tags)
 
-    def test_single_photo_only(self):
+    def test_split_prompts(self):
+        text = "Prompt 1 – Day scene\na sunny studio\n\nPrompt 2 – Night\na neon studio"
+        parts = watcher.split_prompts(text)
+        self.assertEqual(len(parts), 2)
+        self.assertIn("sunny", parts[0])
+        self.assertNotIn("neon", parts[0])
+        self.assertIn("neon", parts[1])
+        self.assertEqual(watcher.split_prompts("just one prompt"), ["just one prompt"])
+
+    def _fake_tg(self):
         tg = watcher.Telegram.__new__(watcher.Telegram)
         tg.channel_id = "-1001"
         calls = []
         tg.call = lambda method, body: calls.append((method, body)) or {"ok": True}
+        return tg, calls
+
+    def test_one_photo_one_prompt_only(self):
+        tg, calls = self._fake_tg()
         tg.send_item(
             {
                 "id": "1",
-                "prompt": "a cat",
+                "prompt": "Prompt 1\nfirst\n\nPrompt 2\nsecond",
                 "model": "m",
-                "media_urls": [
-                    "https://x/1.jpg",
-                    "https://x/2.jpg",
-                    "https://x/3.jpg",
-                ],
+                "media_urls": ["https://x/1.jpg"],
             }
         )
-        self.assertEqual(len(calls), 1)
-        method, body = calls[0]
-        self.assertEqual(method, "sendPhoto")
-        self.assertEqual(body["photo"], "https://x/1.jpg")
-        self.assertEqual(body["parse_mode"], "HTML")
+        self.assertEqual([c[0] for c in calls], ["sendPhoto", "sendMessage"])
+        self.assertIn("first", calls[1][1]["text"])
+        self.assertNotIn("second", calls[1][1]["text"])
+        self.assertIn("<pre>", calls[1][1]["text"])
+
+    def test_two_photos_two_prompts_separate_posts(self):
+        tg, calls = self._fake_tg()
+        tg.send_item(
+            {
+                "id": "1",
+                "prompt": "Prompt 1\nfirst\n\nPrompt 2\nsecond",
+                "model": "m",
+                "media_urls": ["https://x/1.jpg", "https://x/2.jpg"],
+            }
+        )
+        self.assertEqual(
+            [c[0] for c in calls],
+            ["sendPhoto", "sendMessage", "sendPhoto", "sendMessage"],
+        )
+        self.assertEqual(calls[0][1]["photo"], "https://x/1.jpg")
+        self.assertIn("first", calls[1][1]["text"])
+        self.assertEqual(calls[2][1]["photo"], "https://x/2.jpg")
+        self.assertIn("second", calls[3][1]["text"])
 
     def test_chunk_text(self):
         chunks = watcher.chunk_text("a\n" * 3000, 4000)

@@ -395,43 +395,53 @@ class Telegram:
         raise RuntimeError(f"Telegram {method}: retries exhausted")
 
     def send_item(self, item: dict) -> None:
-        caption, full_prompt = build_caption(item)
-        # Always exactly one sample photo, even if the item has several.
-        media = item["media_urls"][:1]
-        if not media:
-            self.call(
-                "sendMessage",
-                {
-                    "chat_id": self.channel_id,
-                    "text": caption[:4096],
-                    "parse_mode": "HTML",
-                },
-            )
+        """Post photo/prompt pairs separately: one photo, one prompt.
+
+        If the item text contains several prompts ("Prompt 1 ...",
+        "Prompt 2 ...") and the item has several photos, each photo is
+        posted with its own prompt as its own post. Extra prompts without
+        a photo (or extra photos without a prompt) are not posted.
+        """
+        segments = split_prompts(item.get("prompt") or "")
+        media = item["media_urls"]
+        if media:
+            pairs = list(zip(media, segments))
         else:
-            try:
-                self.call(
-                    "sendPhoto",
-                    {
-                        "chat_id": self.channel_id,
-                        "photo": media[0],
-                        "caption": caption[:1024],
-                        "parse_mode": "HTML",
-                    },
-                )
-            except RuntimeError as e:
-                log(f"sendPhoto failed ({e}); falling back to a text message")
+            pairs = [(None, segments[0])]
+        for photo, segment in pairs:
+            caption = build_caption(item, segment)
+            if photo is None:
                 self.call(
                     "sendMessage",
                     {
                         "chat_id": self.channel_id,
-                        "text": (caption + "\n" + html.escape(media[0]))[:4096],
+                        "text": caption[:4096],
                         "parse_mode": "HTML",
                     },
                 )
-        if full_prompt:
-            # Prompt too long for a caption: send it in full, still in a
-            # tap-to-copy code block, right after the photo.
-            for chunk in chunk_text(full_prompt, 3500):
+            else:
+                try:
+                    self.call(
+                        "sendPhoto",
+                        {
+                            "chat_id": self.channel_id,
+                            "photo": photo,
+                            "caption": caption[:1024],
+                            "parse_mode": "HTML",
+                        },
+                    )
+                except RuntimeError as e:
+                    log(f"sendPhoto failed ({e}); falling back to a text message")
+                    self.call(
+                        "sendMessage",
+                        {
+                            "chat_id": self.channel_id,
+                            "text": (caption + "\n" + html.escape(photo))[:4096],
+                            "parse_mode": "HTML",
+                        },
+                    )
+            # The prompt itself, in a tap-to-copy code block, right below.
+            for chunk in chunk_text(segment, 3500):
                 self.call(
                     "sendMessage",
                     {
@@ -548,27 +558,58 @@ def make_hashtags(prompt: str, count: int = 4) -> list[str]:
     return tags[:count]
 
 
-def build_caption(item: dict) -> tuple[str, str]:
-    """Return (caption <=1024 chars, overflow prompt text or '').
+_PROMPT_HEADING = re.compile(
+    r"(?im)^[ \t]*(?:prompt|پرامپت)\s*(?:\d+|one|two|three|four|five|six)\b"
+)
 
-    Post style: the prompt in a tap-to-copy code block, the model name,
-    four relevant hashtags, and the channel handle as a footer. No source
-    branding, no author, no item ID.
+
+def split_prompts(text: str) -> list[str]:
+    """Split a multi-prompt text into individual prompts.
+
+    Splits on "Prompt 1 / Prompt 2 / ..." headings, or on --- / ***
+    separator lines. A single prompt returns a one-item list.
     """
-    prompt = (item.get("prompt") or "(no prompt available)").strip()
-    tail_lines = []
+    text = (text or "").strip()
+    if not text:
+        return ["(no prompt available)"]
+    starts = [m.start() for m in _PROMPT_HEADING.finditer(text)]
+    if len(starts) >= 2:
+        parts = []
+        # Keep any intro before "Prompt 1" with the first prompt only if
+        # it is substantial; short intros are dropped.
+        for i, start in enumerate(starts):
+            end = starts[i + 1] if i + 1 < len(starts) else len(text)
+            part = text[start:end].strip()
+            if part:
+                parts.append(part)
+        if parts:
+            return parts
+    parts = [p.strip() for p in re.split(r"(?m)^\s*(?:---+|\*\*\*+)\s*$", text)]
+    parts = [p for p in parts if p]
+    return parts or [text]
+
+
+def build_caption(item: dict, prompt_segment: str) -> str:
+    """Photo caption in the channel's fixed structure:
+
+        📝 Full prompt below 👇
+
+        🤖 Model: <model>
+
+        #tag1 #tag2 #tag3 #tag4
+
+        More prompts: @promptbaank
+
+    No source branding, no author, no item ID. Hashtags are derived
+    from this post's own prompt segment.
+    """
+    lines = ["📝 Full prompt below 👇"]
     if item.get("model"):
-        tail_lines.append(f"🤖 Model: {html.escape(str(item['model']))}")
-    tail_lines.append(" ".join(make_hashtags(prompt)))
+        lines.append(f"🤖 Model: {html.escape(str(item['model']))}")
+    lines.append(" ".join(make_hashtags(prompt_segment)))
     if TG_CHANNEL_HANDLE:
-        tail_lines.append(f"More prompts: {html.escape(TG_CHANNEL_HANDLE)}")
-    tail = "\n".join(tail_lines)
-    caption = f"<pre>{html.escape(prompt)}</pre>\n\n{tail}"
-    if len(caption) <= 1024:
-        return caption, ""
-    # Too long for a Telegram caption: photo carries model/hashtags/footer
-    # and the full prompt follows immediately in its own code block.
-    return f"📝 Full prompt below 👇\n\n{tail}", prompt
+        lines.append(f"More prompts: {html.escape(TG_CHANNEL_HANDLE)}")
+    return "\n\n".join(lines)
 
 def chunk_text(text: str, size: int) -> list[str]:
     chunks = []
@@ -648,9 +689,12 @@ def main() -> int:
             log(f"SOURCE UNAVAILABLE during enrich: {e}")
             break
         if DRY_RUN:
-            caption, _ = build_caption(item)
-            log(f"[dry-run] would post {item['id']} media={item['media_urls']}")
-            log("[dry-run] caption:\n" + caption)
+            segments = split_prompts(item.get("prompt") or "")
+            pairs = list(zip(item["media_urls"], segments)) or [(None, segments[0])]
+            for photo, segment in pairs:
+                log(f"[dry-run] would post {item['id']} photo={photo}")
+                log("[dry-run] caption:\n" + build_caption(item, segment))
+                log("[dry-run] prompt:\n" + segment)
         else:
             assert telegram is not None
             try:

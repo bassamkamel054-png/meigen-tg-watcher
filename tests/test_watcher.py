@@ -59,9 +59,20 @@ class TestParsing(unittest.TestCase):
 class TestCaption(unittest.TestCase):
     def test_short_prompt_fits(self):
         caption, overflow = watcher.build_caption(
-            {"id": "1", "prompt": "hello", "model": "m", "author": "a"}
+            {
+                "id": "item12345",
+                "prompt": "hello",
+                "model": "nanobanana",
+                "author": "someauthor",
+            }
         )
-        self.assertIn("hello", caption)
+        self.assertIn("<pre>hello</pre>", caption)
+        self.assertIn("Model: nanobanana", caption)
+        self.assertIn("More prompts: @promptbaank", caption)
+        self.assertNotIn("MeiGen", caption)
+        self.assertNotIn("someauthor", caption)
+        self.assertNotIn("item12345", caption)
+        self.assertEqual(caption.count("#"), 4)
         self.assertEqual(overflow, "")
         self.assertLessEqual(len(caption), 1024)
 
@@ -70,13 +81,44 @@ class TestCaption(unittest.TestCase):
             {"id": "1", "prompt": "x" * 5000, "model": "", "author": ""}
         )
         self.assertLessEqual(len(caption), 1024)
+        self.assertEqual(caption.count("#"), 4)
         self.assertIn("x" * 5000, overflow)
+
+    def test_hashtags_relevant_and_exactly_four(self):
+        tags = watcher.make_hashtags(
+            "cyberpunk portrait of a woman in a neon city at night"
+        )
+        self.assertEqual(len(tags), 4)
+        self.assertIn("#Cyberpunk", tags)
+        self.assertIn("#Portrait", tags)
+
+    def test_single_photo_only(self):
+        tg = watcher.Telegram.__new__(watcher.Telegram)
+        tg.channel_id = "-1001"
+        calls = []
+        tg.call = lambda method, body: calls.append((method, body)) or {"ok": True}
+        tg.send_item(
+            {
+                "id": "1",
+                "prompt": "a cat",
+                "model": "m",
+                "media_urls": [
+                    "https://x/1.jpg",
+                    "https://x/2.jpg",
+                    "https://x/3.jpg",
+                ],
+            }
+        )
+        self.assertEqual(len(calls), 1)
+        method, body = calls[0]
+        self.assertEqual(method, "sendPhoto")
+        self.assertEqual(body["photo"], "https://x/1.jpg")
+        self.assertEqual(body["parse_mode"], "HTML")
 
     def test_chunk_text(self):
         chunks = watcher.chunk_text("a\n" * 3000, 4000)
         self.assertTrue(all(len(c) <= 4000 for c in chunks))
         self.assertGreater(len(chunks), 1)
-
 
 class TestSort(unittest.TestCase):
     def test_oldest_first_by_created_at(self):

@@ -40,8 +40,11 @@ MEIGEN_BASE = os.environ.get("MEIGEN_BASE", "https://www.meigen.ai").rstrip("/")
 MCP_URL = os.environ.get("MEIGEN_MCP_URL", f"{MEIGEN_BASE}/api/mcp")
 SEEN_PATH = Path(os.environ.get("SEEN_PATH", "seen.json"))
 SEEN_LIMIT = int(os.environ.get("SEEN_LIMIT", "2000"))
-MAX_ITEMS_PER_RUN = int(os.environ.get("MAX_ITEMS_PER_RUN", "10"))
+MAX_ITEMS_PER_RUN = int(os.environ.get("MAX_ITEMS_PER_RUN", "1"))
 MEIGEN_QUERY = os.environ.get("MEIGEN_QUERY", "ai art")
+# "featured" walks MeiGen's Popular/featured gallery in order;
+# "search" watches search_gallery for MEIGEN_QUERY instead.
+MEIGEN_MODE = os.environ.get("MEIGEN_MODE", "featured").strip().lower()
 MEIGEN_PAGES = max(1, int(os.environ.get("MEIGEN_PAGES", "1")))
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in {"1", "true", "yes"}
 SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "").lower() in {
@@ -93,29 +96,45 @@ def http_json(
 
 
 def parse_maybe_sse(raw: str) -> dict:
-    """Parse a JSON body or a Streamable-HTTP SSE body (data: lines)."""
+    """Parse a JSON body or a Streamable-HTTP SSE body (data: lines).
+
+    MeiGen sometimes embeds literal newlines inside JSON strings in the
+    SSE payload, which splits one event across lines without "data:"
+    prefixes; reassemble those continuations and parse leniently.
+    """
     raw = raw.strip()
     if not raw:
         return {}
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, strict=False)
         return parsed if isinstance(parsed, dict) else {"_list": parsed}
     except json.JSONDecodeError:
         pass
     last: dict = {}
-    for line in raw.splitlines():
-        line = line.strip()
-        if line.startswith("data:"):
-            payload = line[5:].strip()
-            if payload and payload != "[DONE]":
-                try:
-                    obj = json.loads(payload)
-                    if isinstance(obj, dict):
-                        last = obj
-                except json.JSONDecodeError:
-                    continue
+    for block in raw.split("\n\n"):
+        lines = block.splitlines()
+        payload_lines = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("data:"):
+                payload_lines.append(stripped[5:].strip())
+            elif stripped.startswith("event:") or stripped.startswith("id:"):
+                continue
+            elif payload_lines:
+                payload_lines.append(line)  # continuation of split payload
+        if not payload_lines:
+            continue
+        try:
+            obj = json.loads("\n".join(payload_lines), strict=False)
+        except json.JSONDecodeError:
+            continue
+        # Prefer the JSON-RPC response event; trailing notification
+        # events must not overwrite it.
+        if isinstance(obj, dict) and ("result" in obj or "error" in obj):
+            last = obj
+        elif isinstance(obj, dict) and not last:
+            last = obj
     return last
-
 
 def check_source_status(status: int, headers: dict, what: str) -> None:
     if status in (403, 429):
@@ -146,7 +165,7 @@ def extract_items(node, out: list[dict], seen_ids: set[str]) -> None:
             extract_items(value, out, seen_ids)
     elif isinstance(node, str) and node.strip().startswith(("{", "[")):
         try:
-            extract_items(json.loads(node), out, seen_ids)
+            extract_items(json.loads(node, strict=False), out, seen_ids)
         except json.JSONDecodeError:
             pass
 
@@ -161,7 +180,7 @@ def normalize_item(raw: dict) -> dict | None:
     )
     if isinstance(media, str):
         media = [media]
-    for key in ("thumbnail_url", "thumbnailUrl", "image_url", "imageUrl", "url"):
+    for key in ("thumbnail_url", "thumbnailUrl", "previewUrl", "preview_url", "image_url", "imageUrl", "url"):
         val = raw.get(key)
         if isinstance(val, str) and val.startswith("http") and val not in media:
             # Only treat a bare `url` as media if it looks like an image.
@@ -275,6 +294,95 @@ def discover_via_mcp(query: str, pages: int) -> list[dict]:
     return items
 
 
+def _mcp_session() -> dict:
+    """Initialize an MCP session; return headers for subsequent calls."""
+    status, _payload, resp_headers = http_json(
+        "POST",
+        MCP_URL,
+        body={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "meigen-tg-watcher", "version": "1.0"},
+            },
+        },
+    )
+    check_source_status(status, resp_headers, "MCP initialize")
+    headers: dict = {}
+    session_id = resp_headers.get("Mcp-Session-Id") or resp_headers.get(
+        "mcp-session-id"
+    )
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+        http_json(
+            "POST",
+            MCP_URL,
+            body={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers=headers,
+        )
+    return headers
+
+
+def _mcp_tool(headers: dict, call_id: int, name: str, arguments: dict) -> dict:
+    status, payload, resp_headers = http_json(
+        "POST",
+        MCP_URL,
+        body={
+            "jsonrpc": "2.0",
+            "id": call_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+        headers=headers,
+    )
+    check_source_status(status, resp_headers, f"MCP {name}")
+    if isinstance(payload.get("error"), dict):
+        raise RuntimeError(
+            f"MCP {name} error: {payload['error'].get('message', payload['error'])}"
+        )
+    return payload.get("result", payload)
+
+
+def discover_featured(
+    seen_set: set[str], start_offset: int, max_items: int, max_pages: int = 10
+) -> tuple[list[dict], int, int]:
+    """Walk the Popular/featured gallery from `start_offset`.
+
+    Returns (fresh items in featured order, offset to resume from next
+    run, total items scanned). Pages with no fresh items are skipped;
+    the resume offset stays on a page that still has unposted fresh
+    items, so each run makes only a couple of source requests.
+    """
+    headers = _mcp_session()
+    offset = max(0, start_offset)
+    scanned = 0
+    for page in range(max_pages):
+        result = _mcp_tool(
+            headers, 20 + page, "browse_gallery", {"offset": offset, "limit": 6}
+        )
+        items: list[dict] = []
+        extract_items(result, items, set())
+        scanned += len(items)
+        page_info = find_pagination(result)
+        fresh = [i for i in items if i["id"] not in seen_set]
+        log(
+            f"Featured offset={offset}: {len(items)} item(s), "
+            f"{len(fresh)} fresh"
+        )
+        if fresh:
+            # Resume on this same page next run; seen.json filters out
+            # the ones already posted.
+            return fresh[:max_items], offset, scanned
+        if not page_info.get("hasMore"):
+            return [], 0, scanned  # reached the end; restart from top
+        next_offset = page_info.get("nextOffset")
+        offset = int(next_offset) if isinstance(next_offset, int) else offset + 6
+    return [], offset, scanned
+
+
 def find_pagination(node) -> dict:
     if isinstance(node, dict):
         if "hasMore" in node or "nextOffset" in node:
@@ -342,11 +450,26 @@ def load_seen() -> list[str]:
     return []
 
 
-def save_seen(seen: list[str]) -> None:
+def load_browse_offset() -> int:
+    if not SEEN_PATH.exists():
+        return 0
+    try:
+        data = json.loads(SEEN_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return 0
+    if isinstance(data, dict) and isinstance(data.get("browse_offset"), int):
+        return max(0, data["browse_offset"])
+    return 0
+
+
+def save_seen(seen: list[str], browse_offset: int | None = None) -> None:
     trimmed = seen[-SEEN_LIMIT:]
+    if browse_offset is None:
+        browse_offset = load_browse_offset()
     payload = {
         "version": 1,
         "updated_at": datetime.now(timezone.utc).isoformat(),
+        "browse_offset": browse_offset,
         "seen": trimmed,
     }
     tmp = SEEN_PATH.with_suffix(".json.tmp")
@@ -648,11 +771,21 @@ def main() -> int:
         )
         return 0
 
+    pending_offset: int | None = None
     try:
         list_url = os.environ.get("MEIGEN_LIST_URL", "").strip()
         if list_url:
             log("Discovering via MEIGEN_LIST_URL")
             items = discover_via_list_url(list_url)
+        elif MEIGEN_MODE == "featured":
+            seen = load_seen()
+            start_offset = load_browse_offset()
+            log(f"Discovering via MCP browse_gallery (Popular/featured) from offset={start_offset}")
+            fresh, pending_offset, scanned = discover_featured(
+                set(seen), start_offset, MAX_ITEMS_PER_RUN
+            )
+            log(f"Scanned {scanned} featured item(s); resume offset={pending_offset}")
+            return _post_fresh(fresh, seen, tg_token, tg_channel, pending_offset)
         else:
             log(f"Discovering via MCP search_gallery query={MEIGEN_QUERY!r} pages={MEIGEN_PAGES}")
             items = discover_via_mcp(MEIGEN_QUERY, MEIGEN_PAGES)
@@ -676,8 +809,20 @@ def main() -> int:
         return 0
 
     fresh = sort_oldest_first(fresh)[:MAX_ITEMS_PER_RUN]
+    return _post_fresh(fresh, seen, tg_token, tg_channel, pending_offset)
+
+
+def _post_fresh(
+    fresh: list[dict],
+    seen: list[str],
+    tg_token: str,
+    tg_channel: str,
+    pending_offset: int | None,
+) -> int:
     log(f"{len(fresh)} new item(s) to post")
     if not fresh:
+        if pending_offset is not None and not DRY_RUN:
+            save_seen(seen, pending_offset)
         return 0
 
     telegram = None if DRY_RUN else Telegram(tg_token, tg_channel)
@@ -709,6 +854,8 @@ def main() -> int:
         if not DRY_RUN:
             save_seen(seen)  # persist after each success: no duplicates
 
+    if pending_offset is not None and not DRY_RUN:
+        save_seen(seen, pending_offset)
     log(f"Done. Posted {posted} item(s).")
     return 0
 

@@ -149,5 +149,39 @@ class TestSort(unittest.TestCase):
         )
 
 
+class TestFeatured(unittest.TestCase):
+    def test_sse_split_payload(self):
+        raw = 'event: message\ndata: {"result": {"content": [{"type": "text", "text": "line1\nline2"}]}}\n\n'
+        parsed = watcher.parse_maybe_sse(raw)
+        self.assertEqual(
+            parsed["result"]["content"][0]["text"], "line1\nline2"
+        )
+
+    def test_preview_url_item(self):
+        item = watcher.normalize_item(
+            {"id": "9", "title": "t", "previewUrl": "https://x/p.jpg", "model": "GPT Image"}
+        )
+        self.assertEqual(item["media_urls"], ["https://x/p.jpg"])
+
+    def test_discover_featured_walks_pages(self):
+        pages = {
+            0: (["a", "b"], 6, True),
+            6: (["c", "d"], 12, True),
+        }
+        watcher._mcp_session = lambda: {}
+        def fake_tool(headers, call_id, name, args):
+            ids, nxt, more = pages[args["offset"]]
+            import json as _json
+            return {"content": [{"type": "text", "text": _json.dumps({
+                "collection": "featured", "hasMore": more, "nextOffset": nxt,
+                "gallery": [{"id": i, "previewUrl": f"https://x/{i}.jpg"} for i in ids],
+            })}]}
+        watcher._mcp_tool = fake_tool
+        fresh, offset, scanned = watcher.discover_featured({"a", "b"}, 0, 1)
+        self.assertEqual([i["id"] for i in fresh], ["c"])
+        self.assertEqual(offset, 6)
+        self.assertEqual(scanned, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

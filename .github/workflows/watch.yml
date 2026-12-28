@@ -2,8 +2,9 @@ name: Watch MeiGen and post to Telegram
 
 on:
   schedule:
-    # Every 10 minutes (UTC). GitHub may delay scheduled runs under load.
-    - cron: "*/10 * * * *"
+    # Hourly (UTC), one Popular item per run: a steady channel cadence
+    # that stays far below Telegram and MeiGen rate limits.
+    - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       send_on_first_run:
@@ -46,7 +47,8 @@ jobs:
           MEIGEN_QUERY: ${{ vars.MEIGEN_QUERY || 'ai art' }}
           MEIGEN_PAGES: ${{ vars.MEIGEN_PAGES || '1' }}
           MEIGEN_LIST_URL: ${{ vars.MEIGEN_LIST_URL || '' }}
-          MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '10' }}
+          MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '1' }}
+          MEIGEN_MODE: ${{ vars.MEIGEN_MODE || 'featured' }}
           SEND_ON_FIRST_RUN: ${{ inputs.send_on_first_run && '1' || '' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: python watcher.py

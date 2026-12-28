@@ -24,8 +24,10 @@ log clearly and exit 0 so the next scheduled run acts as the backoff.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -48,6 +50,8 @@ SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "").lower() in {
     "yes",
 }
 USER_AGENT = "meigen-tg-watcher/1.0 (+https://www.meigen.ai)"
+# Shown in the footer of every post, e.g. "More prompts: @promptbaank".
+TG_CHANNEL_HANDLE = os.environ.get("TG_CHANNEL_HANDLE", "@promptbaank").strip()
 
 
 def log(msg: str) -> None:
@@ -382,13 +386,18 @@ class Telegram:
 
     def send_item(self, item: dict) -> None:
         caption, full_prompt = build_caption(item)
-        media = item["media_urls"]
+        # Always exactly one sample photo, even if the item has several.
+        media = item["media_urls"][:1]
         if not media:
             self.call(
                 "sendMessage",
-                {"chat_id": self.channel_id, "text": caption[:4096]},
+                {
+                    "chat_id": self.channel_id,
+                    "text": caption[:4096],
+                    "parse_mode": "HTML",
+                },
             )
-        elif len(media) == 1:
+        else:
             try:
                 self.call(
                     "sendPhoto",
@@ -396,6 +405,7 @@ class Telegram:
                         "chat_id": self.channel_id,
                         "photo": media[0],
                         "caption": caption[:1024],
+                        "parse_mode": "HTML",
                     },
                 )
             except RuntimeError as e:
@@ -404,43 +414,151 @@ class Telegram:
                     "sendMessage",
                     {
                         "chat_id": self.channel_id,
-                        "text": (caption + "\n" + media[0])[:4096],
+                        "text": (caption + "\n" + html.escape(media[0]))[:4096],
+                        "parse_mode": "HTML",
                     },
                 )
-        else:
-            group = [
-                {"type": "photo", "media": url} for url in media[:10]
-            ]
-            group[0]["caption"] = caption[:1024]
-            self.call(
-                "sendMediaGroup",
-                {"chat_id": self.channel_id, "media": group},
-            )
         if full_prompt:
-            for chunk in chunk_text(full_prompt, 4000):
+            # Prompt too long for a caption: send it in full, still in a
+            # tap-to-copy code block, right after the photo.
+            for chunk in chunk_text(full_prompt, 3500):
                 self.call(
                     "sendMessage",
-                    {"chat_id": self.channel_id, "text": chunk},
+                    {
+                        "chat_id": self.channel_id,
+                        "text": f"<pre>{html.escape(chunk)}</pre>",
+                        "parse_mode": "HTML",
+                    },
                 )
                 time.sleep(1)
 
+# Style/subject keywords -> hashtag, matched against the prompt text so
+# every post gets hashtags relevant to what the prompt creates.
+STYLE_TAGS: list[tuple[tuple[str, ...], str]] = [
+    (("portrait",), "#Portrait"),
+    (("anime",), "#AnimeArt"),
+    (("manga",), "#MangaArt"),
+    (("cyberpunk",), "#Cyberpunk"),
+    (("steampunk",), "#Steampunk"),
+    (("fantasy", "magical", "wizard", "witch", "elf"), "#FantasyArt"),
+    (("sci-fi", "science fiction", "futuristic", "spaceship"), "#SciFiArt"),
+    (("robot", "android", "cyborg"), "#RobotArt"),
+    (("landscape", "scenery", "vista"), "#Landscape"),
+    (("nature", "wildlife"), "#NatureArt"),
+    (("ocean", "sea ", "beach", "underwater", "wave"), "#Ocean"),
+    (("forest", "jungle", "tree"), "#Forest"),
+    (("mountain",), "#Mountains"),
+    (("city", "urban", "street", "tokyo", "neon city"), "#Cityscape"),
+    (("architecture", "building", "castle", "temple"), "#Architecture"),
+    (("fashion", "outfit", "dress", "model wearing"), "#FashionPhotography"),
+    (("food", "cuisine", "dish", "coffee", "cake"), "#FoodPhotography"),
+    (("cat", "kitten"), "#CatArt"),
+    (("dog", "puppy"), "#DogArt"),
+    (("car", "vehicle", "motorcycle"), "#CarPhotography"),
+    (("space", "astronaut", "galaxy", "planet", "nebula"), "#SpaceArt"),
+    (("watercolor",), "#Watercolor"),
+    (("oil painting",), "#OilPainting"),
+    (("pixel art",), "#PixelArt"),
+    (("3d render", "octane render", "blender", "cgi"), "#Render3D"),
+    (("cartoon",), "#CartoonArt"),
+    (("comic",), "#ComicArt"),
+    (("photorealistic", "hyperrealistic", "realistic", "photo of"), "#Photorealistic"),
+    (("neon",), "#NeonArt"),
+    (("vintage", "retro"), "#RetroStyle"),
+    (("minimalist", "minimal"), "#Minimalist"),
+    (("abstract",), "#AbstractArt"),
+    (("surreal", "dreamlike"), "#SurrealArt"),
+    (("gothic", "dark ", "horror", "spooky"), "#DarkArt"),
+    (("cute", "kawaii", "chibi"), "#Kawaii"),
+    (("warrior", "knight", "samurai"), "#WarriorArt"),
+    (("dragon",), "#DragonArt"),
+    (("flower", "floral", "rose", "blossom"), "#FloralArt"),
+    (("sunset", "sunrise", "golden hour"), "#GoldenHour"),
+    (("night", "moonlight", "starry"), "#NightPhotography"),
+    (("winter", "snow"), "#WinterArt"),
+    (("desert",), "#Desert"),
+    (("interior", "living room", "bedroom design"), "#InteriorDesign"),
+    (("logo",), "#LogoDesign"),
+    (("poster",), "#PosterDesign"),
+    (("character design", "character sheet"), "#CharacterDesign"),
+    (("digital art", "digital painting", "illustration"), "#DigitalArt"),
+    (("cinematic", "film still", "movie scene"), "#Cinematic"),
+    (("macro",), "#MacroPhotography"),
+    (("aerial", "drone shot", "bird's eye"), "#AerialPhotography"),
+    (("woman", "girl", "female"), "#PortraitArt"),
+    (("man ", "boy", "male"), "#CharacterArt"),
+]
+
+_STOPWORDS = {
+    "with", "from", "that", "this", "there", "their", "wearing", "style",
+    "image", "photo", "picture", "detailed", "highly", "ultra", "quality",
+    "resolution", "render", "rendered", "lighting", "background", "scene",
+    "view", "shot", "close", "full", "body", "and", "the", "for", "very",
+    "more", "than", "into", "over", "under", "about", "against", "while",
+    "beautiful", "stunning", "amazing", "masterpiece", "best", "award",
+    "winning", "trending", "artstation", "sharp", "focus", "depth",
+    "field", "colors", "color", "colour", "vibrant", "soft", "dramatic",
+}
+
+
+def make_hashtags(prompt: str, count: int = 4) -> list[str]:
+    """Exactly `count` hashtags relevant to the prompt's style/subject."""
+    text = f" {prompt.lower()} "
+    matched: list[tuple[int, str]] = []
+    for keywords, tag in STYLE_TAGS:
+        positions = [text.find(k) for k in keywords if k in text]
+        if positions:
+            matched.append((min(positions), tag))
+    tags: list[str] = []
+    for _, tag in sorted(matched):
+        if tag not in tags:
+            tags.append(tag)
+    if len(tags) < count:
+        # Fill from the prompt's own most frequent meaningful words.
+        words = re.findall(r"[a-z][a-z-]{3,19}", prompt.lower())
+        freq: dict[str, int] = {}
+        first: dict[str, int] = {}
+        for i, w in enumerate(words):
+            w = w.strip("-")
+            if not 4 <= len(w) <= 20 or w in _STOPWORDS:
+                continue
+            freq[w] = freq.get(w, 0) + 1
+            first.setdefault(w, i)
+        for w in sorted(freq, key=lambda w: (-freq[w], first[w])):
+            tag = "#" + "".join(part.capitalize() for part in w.split("-"))
+            if tag not in tags:
+                tags.append(tag)
+            if len(tags) >= count:
+                break
+    for filler in ("#AIPrompt", "#AIArt", "#PromptBank", "#PromptEngineering"):
+        if len(tags) >= count:
+            break
+        if filler not in tags:
+            tags.append(filler)
+    return tags[:count]
+
 
 def build_caption(item: dict) -> tuple[str, str]:
-    """Return (caption <=1024 chars, overflow prompt text or '')."""
-    header_bits = ["🎨 MeiGen"]
+    """Return (caption <=1024 chars, overflow prompt text or '').
+
+    Post style: the prompt in a tap-to-copy code block, the model name,
+    four relevant hashtags, and the channel handle as a footer. No source
+    branding, no author, no item ID.
+    """
+    prompt = (item.get("prompt") or "(no prompt available)").strip()
+    tail_lines = []
     if item.get("model"):
-        header_bits.append(f"Model: {item['model']}")
-    if item.get("author"):
-        header_bits.append(f"Author: {item['author']}")
-    header = " | ".join(header_bits) + f"\nID: {item['id']}\n\nPrompt:\n"
-    prompt = item.get("prompt") or "(no prompt available)"
-    caption = header + prompt
+        tail_lines.append(f"🤖 Model: {html.escape(str(item['model']))}")
+    tail_lines.append(" ".join(make_hashtags(prompt)))
+    if TG_CHANNEL_HANDLE:
+        tail_lines.append(f"More prompts: {html.escape(TG_CHANNEL_HANDLE)}")
+    tail = "\n".join(tail_lines)
+    caption = f"<pre>{html.escape(prompt)}</pre>\n\n{tail}"
     if len(caption) <= 1024:
         return caption, ""
-    room = 1024 - len(header) - len("\n… (full prompt in the next message)")
-    short = header + prompt[: max(room, 0)].rstrip() + "\n… (full prompt in the next message)"
-    return short, f"📝 Full prompt — ID: {item['id']}\n\n{prompt}"
-
+    # Too long for a Telegram caption: photo carries model/hashtags/footer
+    # and the full prompt follows immediately in its own code block.
+    return f"📝 Full prompt below 👇\n\n{tail}", prompt
 
 def chunk_text(text: str, size: int) -> list[str]:
     chunks = []

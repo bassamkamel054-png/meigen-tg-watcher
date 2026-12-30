@@ -241,6 +241,17 @@ class TestInbox(unittest.TestCase):
         self.assertEqual(item["model"], "Midjourney 6")
         self.assertEqual(item["prompt"], "a cat, --ar 1:1")
         self.assertEqual(item["media_urls"], ["https://cdn.prompthero.com/x.png"])
+        item2 = watcher.parse_prompthero_page(
+            page.replace(
+                "https://cdn.prompthero.com/x.png",
+                "https://cdn.prompthero.com/abc123xyz-midjourney-a-cat.png",
+            ),
+            "https://prompthero.com/prompt/abc123-midjourney-a-cat",
+        )
+        self.assertEqual(
+            item2["media_urls"],
+            ["https://img.prompthero.com/abc123xyz/1080.webp"],
+        )
         self.assertEqual(
             watcher.extract_prompthero_urls(
                 "see https://prompthero.com/prompt/abc123-midjourney-a-cat ok"

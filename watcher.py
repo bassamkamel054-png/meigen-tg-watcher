@@ -940,9 +940,24 @@ def parse_prompthero_page(page_html: str, url: str) -> dict:
         return html.unescape(m.group(1)) if m else ""
 
     image = meta("og:image")
+    # og:image is a multi-MB PNG; the 1080px WebP copy is tiny and
+    # Telegram accepts it, so prefer that when the URL shape allows.
+    cdn = re.match(r"https://cdn\.prompthero\.com/([a-z0-9]+)-", image)
+    if cdn:
+        image = f"https://img.prompthero.com/{cdn.group(1)}/1080.webp"
     description = meta("description")
     model_match = re.match(r"(.+?)\s+prompt\s*·", description)
     model = model_match.group(1).strip() if model_match else ""
+    if not model:
+        slug_model = re.search(
+            r"-(midjourney|chatgpt-image|flux|stable-diffusion|ideogram|"
+            r"leonardo|imagen|nano-banana|hunyuan|hero)-?(\d+(?:-\d+)?)?-",
+            slug,
+        )
+        if slug_model:
+            model = slug_model.group(1).replace("-", " ").title()
+            if slug_model.group(2):
+                model += " " + slug_model.group(2).replace("-", ".")
 
     prompt = ""
     block = re.search(

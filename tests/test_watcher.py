@@ -225,6 +225,29 @@ class TestFeatured(unittest.TestCase):
 
 
 class TestInbox(unittest.TestCase):
+    def test_prompthero_parse(self):
+        page = (
+            '<meta name="description" content="Midjourney 6 prompt · for '
+            'photography · &quot;a cat&quot; · 10 views">'
+            '<meta property="og:image" content="https://cdn.prompthero.com/x.png">'
+            '<div class="bg-muted/50 rounded-lg px-4 py-3"><div '
+            'class="font-semibold"><span><a href="/search?q=a%20cat">a cat,</a>'
+            '<a href="/search?q=--ar%2011"> --ar 1:1</a></span></div></div>'
+        )
+        item = watcher.parse_prompthero_page(
+            page, "https://prompthero.com/prompt/abc123-midjourney-a-cat"
+        )
+        self.assertEqual(item["id"], "prompthero:abc123")
+        self.assertEqual(item["model"], "Midjourney 6")
+        self.assertEqual(item["prompt"], "a cat, --ar 1:1")
+        self.assertEqual(item["media_urls"], ["https://cdn.prompthero.com/x.png"])
+        self.assertEqual(
+            watcher.extract_prompthero_urls(
+                "see https://prompthero.com/prompt/abc123-midjourney-a-cat ok"
+            ),
+            ["https://prompthero.com/prompt/abc123-midjourney-a-cat"],
+        )
+
     def test_extract_ids(self):
         text = "https://www.meigen.ai/gallery/2109123213351632977 and community_554a5031-3429-4603-8df6-ad131074d01d"
         self.assertEqual(

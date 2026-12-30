@@ -407,7 +407,7 @@ def find_pagination(node) -> dict:
 
 def enrich(item: dict) -> dict:
     """Fill prompt/media from the public GET /api/images/{id} endpoint."""
-    if item["id"].startswith("sha256:"):
+    if item["id"].startswith(("sha256:", "prompthero:")):
         return item
     url = f"{MEIGEN_BASE}/api/images/{urllib.parse.quote(item['id'], safe='')}"
     status, payload, resp_headers = http_json("GET", url)
@@ -909,6 +909,68 @@ _MEIGEN_ID = re.compile(
 )
 
 
+_PROMPTHERO_URL = re.compile(
+    r"https?://(?:www\.)?prompthero\.com/prompt/([A-Za-z0-9][^\s\"'<>]*)"
+)
+
+
+def extract_prompthero_urls(text: str) -> list[str]:
+    """PromptHero prompt-page URLs found in a message (deduped)."""
+    urls: list[str] = []
+    for match in _PROMPTHERO_URL.finditer(text or ""):
+        url = match.group(0).rstrip(").,")
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def parse_prompthero_page(page_html: str, url: str) -> dict:
+    """Extract photo, prompt and model from a PromptHero prompt page."""
+    slug = url.rstrip("/").rsplit("/", 1)[-1]
+    item_id = "prompthero:" + slug.split("-", 1)[0]
+
+    def meta(prop: str) -> str:
+        m = re.search(
+            rf'<meta[^>]+(?:property|name)="{re.escape(prop)}"[^>]+content="([^"]*)"',
+            page_html,
+        ) or re.search(
+            rf'<meta[^>]+content="([^"]*)"[^>]+(?:property|name)="{re.escape(prop)}"',
+            page_html,
+        )
+        return html.unescape(m.group(1)) if m else ""
+
+    image = meta("og:image")
+    description = meta("description")
+    model_match = re.match(r"(.+?)\s+prompt\s*·", description)
+    model = model_match.group(1).strip() if model_match else ""
+
+    prompt = ""
+    block = re.search(
+        r'<div class="bg-muted/50 rounded-lg px-4 py-3">(.*?)</div>\s*</div>',
+        page_html,
+        re.S,
+    )
+    if block:
+        prompt = html.unescape(re.sub(r"<[^>]+>", "", block.group(1)))
+        prompt = re.sub(r"\s+", " ", prompt).strip()
+    if not prompt or not image:
+        raise ValueError("prompt/media not found on this PromptHero page")
+    return {
+        "id": item_id,
+        "media_urls": [image],
+        "prompt": prompt,
+        "model": model,
+        "author": "",
+        "created_at": "",
+    }
+
+
+def fetch_prompthero_item(url: str) -> dict:
+    resp = requests.get(url, timeout=30, headers={"User-Agent": USER_AGENT})
+    resp.raise_for_status()
+    return parse_prompthero_page(resp.text, url)
+
+
 def extract_meigen_ids(text: str) -> list[str]:
     """Extract MeiGen item ids from a message containing page links.
 
@@ -947,22 +1009,29 @@ def run_inbox(tg_token: str, tg_channel: str) -> int:
         text = msg.get("text") or msg.get("caption") or ""
         if chat.get("type") != "private" or sender != owner:
             continue
-        ids = extract_meigen_ids(text)
-        if not ids:
+        jobs = [
+            (i, lambda i=i: enrich(
+                {"id": i, "media_urls": [], "prompt": "",
+                 "model": "", "author": "", "created_at": ""}))
+            for i in extract_meigen_ids(text)
+        ] + [
+            ("prompthero:" + u.rstrip("/").rsplit("/", 1)[-1].split("-", 1)[0],
+             lambda u=u: fetch_prompthero_item(u))
+            for u in extract_prompthero_urls(text)
+        ]
+        if not jobs:
             telegram.send_text(
                 chat["id"],
-                "لینک صفحه meigen.ai را بفرستید تا همان لحظه در کانال منتشر کنم. "
-                "برای انتشار مجدد یک پست تکراری، کلمه force را هم بنویسید.",
+                "لینک صفحه meigen.ai یا prompthero.com را بفرستید تا در کانال "
+                "منتشر کنم. برای انتشار مجدد یک پست تکراری، کلمه force را "
+                "هم بنویسید.",
             )
             continue
         force = "force" in text.lower() or "دوباره" in text
         posted_hashes = load_posted_hashes()
-        for item_id in ids:
+        for item_id, load_item in jobs:
             try:
-                item = enrich(
-                    {"id": item_id, "media_urls": [], "prompt": "",
-                     "model": "", "author": "", "created_at": ""}
-                )
+                item = load_item()
                 if not item.get("prompt") or not item.get("media_urls"):
                     raise ValueError("prompt/media not found for this link")
                 hashes = content_hashes(item)
@@ -1031,15 +1100,16 @@ def main() -> int:
     direct_url = os.environ.get("MEIGEN_URL", "").strip()
     if direct_url:
         ids = extract_meigen_ids(direct_url)
-        if not ids:
-            log(f"MEIGEN_URL has no recognizable MeiGen id: {direct_url!r}")
+        ph_urls = extract_prompthero_urls(direct_url)
+        if not ids and not ph_urls:
+            log(f"MEIGEN_URL has no recognizable MeiGen/PromptHero link: {direct_url!r}")
             return 1
         seen = load_seen()
         items = [
             {"id": i, "media_urls": [], "prompt": "", "model": "",
              "author": "", "created_at": ""}
             for i in ids
-        ]
+        ] + [fetch_prompthero_item(u) for u in ph_urls]
         force = os.environ.get("MEIGEN_FORCE", "").lower() in {"1", "true", "yes"}
         log(f"Direct link mode: posting {len(items)} item(s) on request (force={force})")
         return _post_fresh(items, seen, tg_token, tg_channel, None, force=force)
